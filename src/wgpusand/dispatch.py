@@ -20,7 +20,9 @@ ALIGNMENTS = (MIN_ALIGN, MAX_ALIGN)
 def _fold_label(value):
     if not isinstance(value, str):
         raise ValueError("invalid label")
-    text = value.strip()
+    # Descriptor labels are trimmed of whitespace and folded to lowercase
+    # before the grammar check, so "  Main-Pass " becomes "main-pass".
+    text = value.strip().lower()
     if not 1 <= len(text) <= 24 or any(ch not in LABEL_CHARS for ch in text):
         raise ValueError("invalid label")
     return text
@@ -76,6 +78,13 @@ def parse_dispatch(raw):
         if field not in DISPATCH_PARAMS:
             warnings.append("unknown:" + field)
             continue
+        if field in seen:
+            # Repeated known field: the FIRST value is retained and a
+            # duplicate warning is recorded.  Field names were folded to
+            # lowercase above, so case-variant repeats collide too.  The
+            # warning list is de-duplicated and sorted before return.
+            warnings.append("duplicate:" + field)
+            continue
         seen[field] = value.strip()
     for field in ("groups", "wg"):
         if field not in seen:
@@ -118,36 +127,50 @@ def _check_dispatch(record):
 
 
 def align_bytes(count, alignment=ALIGNMENT):
-    """Round a byte count up to the next multiple of the alignment."""
+    """Round a byte count UP to the next multiple of the alignment.
+
+    An already-aligned count (including zero) is returned unchanged; the
+    dispatch charging path always uses the four-byte alignment.  The
+    sixteen-byte alignment is only offered for the unified-buffer helper.
+    """
     if not isinstance(count, int) or isinstance(count, bool) or count < 0:
         raise ValueError("invalid bytes")
     if not isinstance(alignment, int) or isinstance(alignment, bool):
         raise ValueError("invalid alignment")
     if alignment not in ALIGNMENTS:
         raise ValueError("invalid alignment")
-    return (count // alignment) * alignment
+    return ((count + alignment - 1) // alignment) * alignment
 
 
 def groups_for(total, size):
-    """Return how many workgroups of ``size`` cover ``total`` items."""
+    """Return how many fixed-size chunks cover ``total`` elements.
+
+    Chunk counts use ceiling division: a count that divides exactly produces
+    no extra chunk, and zero elements produce zero chunks.
+    """
     if not isinstance(total, int) or isinstance(total, bool) or total < 0:
         raise ValueError("invalid total")
     if not isinstance(size, int) or isinstance(size, bool) or not 1 <= size <= 256:
         raise ValueError("invalid size")
-    return total // size
+    return (total + size - 1) // size
 
 
 def invocations(dispatch):
-    """Return the threads in one workgroup."""
+    """Return the threads in one workgroup: the workgroup-size triple product."""
     rec = _check_dispatch(dispatch)
-    return rec["groups"][0] * rec["groups"][1] * rec["groups"][2]
+    wg = rec["wg"]
+    return wg[0] * wg[1] * wg[2]
 
 
 def threads(dispatch):
-    """Return the total threads of one dispatch."""
+    """Return the total threads dispatched by one dispatch.
+
+    The total is the workgroup-count triple product multiplied by the
+    per-workgroup thread count (the workgroup-size triple product).
+    """
     rec = _check_dispatch(dispatch)
-    groups = rec["groups"][0]
-    return groups * invocations(rec)
+    groups = rec["groups"]
+    return groups[0] * groups[1] * groups[2] * invocations(rec)
 
 
 def _check_limits(limits):
@@ -183,15 +206,27 @@ def _copy(plan):
 
 def _codes(plan, limits, rec):
     codes = []
-    if max(rec["groups"]) >= limits["max_groups"]:
+    # Every workgroup-count dimension is judged against the device cap; a
+    # dimension exactly equal to the cap is admitted (strict greater-than).
+    if any(dim > limits["max_groups"] for dim in rec["groups"]):
         codes.append("group-limit")
+    # Per-workgroup thread count is the wg triple product, capped at
+    # max_invocations (equality is allowed).
     if invocations(rec) > limits["max_invocations"]:
         codes.append("workgroup-too-large")
+    if rec["binds"] > limits["max_bindings"]:
+        codes.append("binding-limit")
+    # Buffers are charged after four-byte upward alignment.
     size = align_bytes(rec["bytes"], ALIGNMENT)
     if size > limits["max_bytes"]:
         codes.append("buffer-too-large")
     if plan["bytes"] + size > limits["max_total"]:
         codes.append("budget-exceeded")
+    # At most max_dispatches dispatches may be queued in the accumulated
+    # queue.  A rejected dispatch never increments plan["dispatches"], so it
+    # consumes no slot and cannot trigger this code for a later dispatch.
+    if plan["dispatches"] >= limits["max_dispatches"]:
+        codes.append("too-many-dispatches")
     return tuple(sorted(set(codes))), size
 
 
@@ -218,7 +253,12 @@ def submit(plan, raws, limits):
             parsed.append(_check_dispatch(item))
         else:
             raise ValueError("invalid dispatch")
-    snapshot = plan
+    # The whole batch has parsed and validated successfully.  Work on a fresh
+    # copy of the caller's queue from here on: the caller's plan is never
+    # mutated in place, and the returned queue is a new object.  (A parse or
+    # validation failure above raises before this point, so a malformed batch
+    # enqueues nothing and leaves the caller's queue untouched.)
+    snapshot = _copy(plan)
     accepted = []
     reports = []
     for rec in parsed:
